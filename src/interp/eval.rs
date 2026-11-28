@@ -29,8 +29,9 @@
 
 use super::{type_of, Closure, Interpreter, RuntimeError};
 use super::{Control, Env, Loc, Value};
-use crate::ast::{BinOp, Expr, Name, QArg, Query, Rel, Span, Stmt, Ty, UnOp};
+use crate::ast::{BinOp, Decl, Expr, Name, Pattern, QArg, Query, Rel, Span, Stmt, Ty, UnOp};
 use crate::interp::value::{uncomparable, List};
+use crate::relations::check::constructor_decl;
 use crate::relations::engine::{lit_value, named_holes};
 use crate::relations::Subst;
 use std::rc::Rc;
@@ -294,9 +295,63 @@ impl Interpreter {
             }
 
             // ---- M7: algebraic data types ----
-            Expr::Ctor(..) => todo_m7!("E-Ctor"),
-            Expr::Match(..) => todo_m7!("E-Match"),
-            Expr::Try(..) => todo_m7!("E-Try (`?`: match + return)"),
+            Expr::Ctor(name, args, span) => {
+                let decl = self.program.decls.get(name);
+                let is_type = matches!(name.as_str(), "Int" | "Bool" | "String")
+                    || matches!(decl, Some(Decl::Type(..) | Decl::Struct(..)));
+                if is_type && args.is_empty() {
+                    return Ok(Value::Type(name.clone()));
+                }
+                if is_type || decl.is_some() {
+                    return Err(RuntimeError::NotAFunction {
+                        found: type_of(&Value::Type(name.clone())),
+                        span: *span,
+                    }
+                    .into());
+                }
+                let arity = constructor_decl(&self.program, name)
+                    .map(|(_, _, variant)| variant.fields.len());
+                let arity = arity.ok_or_else(|| RuntimeError::UnboundVariable {
+                    name: name.clone(),
+                    span: *span,
+                })?;
+                let values = self.eval_elements(args, env)?;
+                if values.len() != arity {
+                    return Err(RuntimeError::ArityMismatch {
+                        expected: arity,
+                        found: values.len(),
+                        span: *span,
+                    }
+                    .into());
+                }
+                Ok(Value::Ctor(name.clone(), Rc::from(values)))
+            }
+            Expr::Match(scrutinee, arms, span) => {
+                let value = self.eval_expr(scrutinee, env)?;
+                for arm in arms {
+                    let Some(local_env) = match_pattern(&arm.pat, &value, env) else {
+                        continue;
+                    };
+                    if let Some(guard) = &arm.guard {
+                        if !expect_bool(self.eval_expr(guard, &local_env)?, guard.span())? {
+                            continue;
+                        }
+                    }
+                    return self.eval_expr(&arm.body, &local_env);
+                }
+                Err(RuntimeError::NonExhaustiveMatch { span: *span }.into())
+            }
+            Expr::Try(expr, span) => {
+                let value = self.eval_expr(expr, env)?;
+                if let Value::Ctor(name, args) = &value {
+                    match (name.as_str(), args.as_ref()) {
+                        ("Ok" | "Some", [inner]) => return Ok(inner.clone()),
+                        ("Err", [_]) | ("None", []) => return Err(Control::Return(value)),
+                        _ => {}
+                    }
+                }
+                Err(RuntimeError::NonExhaustiveMatch { span: *span }.into())
+            }
 
             // ---- M8: objects ----
             Expr::Struct(..) => todo_m8!("E-Struct"),
@@ -313,6 +368,59 @@ impl Interpreter {
         }
         Ok(values)
     }
+}
+
+/// Extend `env` with a matching pattern's bindings; `None` means try the next arm.
+fn match_pattern(pattern: &Pattern, value: &Value, env: &Env) -> Option<Env> {
+    match (pattern, value) {
+        (Pattern::Wild(_), _) => Some(env.clone()),
+        (Pattern::Var(name, _), _) => Some(env.extend(name.clone(), value.clone())),
+        (Pattern::Lit(lit, _), _) if lit_value(lit) == *value => Some(env.clone()),
+        (Pattern::Ctor(name, patterns, _), Value::Ctor(tag, values)) if name == tag => {
+            match_parts(patterns, values, env)
+        }
+        (Pattern::Tuple(patterns, _), Value::Tuple(values)) => match_parts(patterns, values, env),
+        (Pattern::List(patterns, rest, _), Value::List(list)) => {
+            let mut tail = list;
+            let mut local_env = env.clone();
+            for pattern in patterns {
+                let (head, remaining) = tail.uncons()?;
+                local_env = match_pattern(pattern, head, &local_env)?;
+                tail = remaining;
+            }
+            match rest {
+                Some(name) => Some(local_env.extend(name.clone(), Value::List(tail.clone()))),
+                None => tail.is_empty().then_some(local_env),
+            }
+        }
+        (Pattern::Cons(head, tail, _), Value::List(list)) => {
+            let (first, rest) = list.uncons()?;
+            let local_env = match_pattern(head, first, env)?;
+            match_pattern(tail, &Value::List(rest.clone()), &local_env)
+        }
+        (Pattern::Struct(name, patterns, _), Value::Struct(tag, fields)) if name == tag => patterns
+            .iter()
+            .try_fold(env.clone(), |local_env, (name, pattern)| {
+                let (_, value) = fields.iter().find(|(field, _)| field == name)?;
+                match_pattern(pattern, value, &local_env)
+            }),
+        (Pattern::Or(left, right, _), _) => {
+            match_pattern(left, value, env).or_else(|| match_pattern(right, value, env))
+        }
+        _ => None,
+    }
+}
+
+fn match_parts(patterns: &[Pattern], values: &[Value], env: &Env) -> Option<Env> {
+    if patterns.len() != values.len() {
+        return None;
+    }
+    patterns
+        .iter()
+        .zip(values)
+        .try_fold(env.clone(), |local_env, (pattern, value)| {
+            match_pattern(pattern, value, &local_env)
+        })
 }
 
 fn type_error(expected: Ty, found: &Value, span: Span) -> Control {

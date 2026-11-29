@@ -1,7 +1,5 @@
 # Milestone 7 Description
-
 ## Concept Questions
-
 > `calc.brg` (above) prints `Err("divide by zero")` for `Div(Num(1), Add(Num(0), Num(0)))`. Trace that call through your code: which arm of the
 > `match` runs at each level, what your matcher binds, and what your `Try` arm does when `result(r)?` sees an `Ok`. Then explain how a failing `?`
 > leaves the enclosing function: what your evaluator raises, and which part of your earlier code turns it into the function's result.
@@ -9,9 +7,11 @@
 My `Match` arm in [`eval.rs`](src/interp/eval.rs) evaluates the value being matched once, then tries the arms in order.
 The outer call matches `Div(l, r)`, binding `l` to `Num(1)` and `r` to `Add(Num(0), Num(0))`. Evaluating
 `result(r)` matches `Add(l, r)`, with both names bound to `Num(0)` in that call's environment. Each recursive call
-matches `Num(n)`, binds `n = 0`, and returns `Ok(0)`; the `Try` arm unwraps those values so the addition produces
-`Ok(0)`. Back in the `Div` arm, `result(r)?` unwraps that to `0`, so `d == 0` selects `Err("divide by zero")`.
-The outer `Div` call never evaluates `result(l)`, so `Num(1)` is not visited.
+matches `Num(n)`, binds `n = 0`, and returns `Ok(0)`. In `Ok(result(l)? + result(r)?)`, each `?` runs my `Try`
+arm, which calls `eval_expr` on its operand, matches the resulting `Ok` constructor's single argument, and returns
+that argument with `Ok(inner.clone())` in Rust. The addition therefore receives `0` and `0`; the outer Bridger
+`Ok(...)` constructor wraps their sum as `Ok(0)`. Back in the `Div` arm, `result(r)?` unwraps that to `0`, so
+`d == 0` selects `Err("divide by zero")`. The outer `Div` call never evaluates `result(l)`, so `Num(1)` is not visited.
 
 That particular error is returned normally by the `if` branch. If a `?` instead receives an `Err` or `None`, my
 `Try` arm raises `Control::Return` containing the unchanged constructor value. Rust's `?` propagates that control
@@ -59,9 +59,13 @@ still satisfy the same arm. Comparing it with `signature(Bool)` reveals the miss
 connection between components instead of treating the columns as independent matches.
 
 My `is_exhaustive` includes only arms whose `guard` is `None`. In the second example, `Ok(n) if n > 0` cannot
-cover every `Ok`, because the guard rejects zero and negative values. Coverage therefore ignores that arm rather
-than counting its pattern as unconditional. The unguarded `Ok(_) | Err(_)` covers both constructors by itself;
-at runtime, `Err("no")` fails the first pattern and reaches that second arm, producing `0`.
+cover every `Ok`, because the guard rejects zero and negative values. The coverage check leaves this arm out
+entirely; it neither counts the pattern as unconditional nor analyzes which values satisfy the guard. A more
+advanced checker could recognize that guards such as `n > 0` and `n <= 0` together cover all integers, but guards
+can also call arbitrary pure functions, so proving coverage this way is not generally decidable. Bridger uses
+the conservative rule of requiring the unguarded arms to cover everything. Here, `Ok(_) | Err(_)` does that by
+itself. Guarded arms still participate at runtime; `Err("no")` fails the first pattern and reaches the second
+arm, producing `0`.
 
 > `match (1, 2) { (a, a) => a, _ => 0 }` is `NonLinearPattern` and `match Some(1) { Some(a) | None => 0 }` is `OrPatternBindings`.
 > Point at where your `check_pattern` catches each one. Why does Bridger reject a repeated variable instead of reading it as an equality test, and
@@ -97,7 +101,9 @@ uses `through` to inspect the called body, finds its witness `[println]`, and pr
 > Say how your `::` and `...rest` arms keep the tail shared, and how your `|` arm tries its sides. Naming the provided tools you used (`Value::Ctor`,
 > `List::uncons`, `Pattern::binders`, `type_of`, `Control`) is encouraged.
 
-My `match_pattern` returns an extended `Env` on success or `None` when the value does not fit:
+The evaluator first evaluates the scrutinee once, then calls `match_pattern` on each arm's pattern in order until
+one matches and its guard, if present, passes. My `match_pattern` returns an extended `Env` on success or `None`
+when the value does not fit:
 
 - A wildcard accepts any value and adds no binding.
 - A variable accepts any value and extends the environment with its name and value.
@@ -122,15 +128,23 @@ original context. The guard is checked against `Bool` and the body against the s
 arms check does `is_exhaustive` run, so a body mismatch takes precedence over a coverage gap. A diverging scrutinee
 marks the rest unreachable, and a nonempty match whose bodies all diverge is recorded as diverging too.
 
-My `Try` arm requires an `Option<T>` or `Result<T, E>` operand and produces `T`. It unifies the enclosing return
-type with the same carrier, using fresh arguments so the enclosing success type may differ from `T`. Failure is
-`TryInNonCarrierFunction`, or `TryInLambda` inside a lambda. For `Result`, it then unifies the error types; failure
-is `Mismatch`, with the enclosing error type as expected and the operand's error type as found. There is no M7
-error conversion. When `?` fixes an inferred lambda return type, `note_try_pinned` records that choice; the
-`Lambda` arm changes a `Mismatch` to `TryInLambda` when its expected type equals that pinned return type;
-other errors keep their original form. Outside a function it reports `ReturnOutsideFunction`; a non-carrier
-operand is `TryOnNonCarrier`. An unresolved operand is `Ambiguous` unless it is in dead code. If the operand
-itself diverges, the checker marks the rest unreachable and gives the `?` a fresh type instead.
+My `Try` arm first checks the operand. If it diverges, the checker marks the rest unreachable and gives the `?`
+a fresh type. Otherwise, it resolves the operand's type and requires `Option<T>` or `Result<T, E>`; another type
+gives `TryOnNonCarrier`, and an unresolved type gives `Ambiguous` unless it is in dead code.
+
+Next, it gets the enclosing function's return type, reporting `ReturnOutsideFunction` if there is none. It
+builds the same outer type (`Option` or `Result`) with fresh, unknown type arguments and unifies that with the
+return type. For example, a `Result<Int, String>` operand makes it check the return type against `Result<A, B>`,
+where `A` and `B` are new inference variables. This allows a return type of `Result<Bool, String>` without
+requiring `Bool` to equal the operand's success type, `Int`. If the return type cannot fit that outer type,
+the checker reports `TryInNonCarrierFunction`, or `TryInLambda` inside a lambda.
+
+If this step fixes a previously unknown return type, `note_try_pinned` records it. For `Result`, the checker
+then unifies the operand's error type with the enclosing return type's error type. A failure gives `Mismatch`,
+with the enclosing error type as expected and the operand's error type as found; M7 does not convert errors.
+Finally, `finish_expr` gives the `?` expression the operand's success type `T` and checks it against any expected
+type. Later, if checking a lambda body produces a `Mismatch` whose expected type equals its pinned return type,
+the `Lambda` arm reports `TryInLambda` instead; other errors keep their original form.
 
 > Point out anything that was tricky, a bug you fixed, or a design choice you made. If you used an assistant, say what you had it do and how you
 > checked its work.

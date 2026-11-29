@@ -977,3 +977,320 @@ pub mod helpers {
         }
     }
 }
+
+/// Provided helpers (Milestone M8): the call graph's method nodes. A method
+/// call or a `?` names a callee key, as a call names a function: `H.m` for
+/// the method head `H`'s `impl` provides, `.m` for every `impl`'s method of
+/// that name, `.from` for a `?`. Paste this module at the end of the file,
+/// unchanged.
+pub mod calls {
+    use crate::ast::{Decl, Expr, Lit, Name, Program, QArg, Rel, Span, SrcId};
+    use crate::ast::{Method, Rule, Stmt, Ty, TyKind};
+    use std::collections::{HashMap, HashSet};
+
+    type Types = HashMap<Name, Ty>;
+    type Head = Option<String>;
+    type Roots<'a> = (Vec<&'a Expr>, Vec<(Name, Ty)>);
+    type Bodies<'a> = Vec<(&'a Expr, Vec<Name>)>;
+    type Methods<'a> = Vec<(&'a Ty, &'a Method)>;
+
+    /// The callee key of a method call or a `?` anywhere in `program`, or
+    /// `None`: for any other node, for a method no `impl` provides (a
+    /// built-in conformance, pure), and for a `?` with no `impl From`. A
+    /// receiver the declarations settle reaches its head's method alone:
+    /// `self`, a parameter or generator variable the body does not rebind,
+    /// a literal, a type or struct name, a struct literal, or a field
+    /// chain from one of these.
+    pub fn method_callee(program: &Program, e: &Expr) -> Option<Name> {
+        match e {
+            Expr::Method(recv, m, _, _) => {
+                let types = enclosing_types(program, e.span());
+                let head = receiver_head(program, recv, &types);
+                let key = format!("{}.{m}", head.as_deref().unwrap_or(""));
+                provides(program, head.as_deref(), m).then_some(key)
+            }
+            Expr::Try(..) => provides(program, None, "from").then(|| ".from".into()),
+            _ => None,
+        }
+    }
+
+    /// The bodies behind a method key, each with the names its
+    /// declaration binds there (`self`, then the parameters).
+    pub fn method_bodies<'a>(program: &'a Program, key: &str) -> Bodies<'a> {
+        let mut out = Vec::new();
+        for (_, meth) in methods_of(program, key) {
+            let mut names = vec!["self".to_string()];
+            names.extend(meth.params.iter().map(|p| p.name.clone()));
+            out.push((&meth.body, names));
+        }
+        out
+    }
+
+    /// The declared parameter types behind a method key, `self` aside.
+    pub fn method_params<'a>(program: &'a Program, key: &str) -> Vec<&'a Ty> {
+        let ms = methods_of(program, key);
+        ms.into_iter()
+            .flat_map(|(_, m)| m.params.iter().map(|p| &p.ty))
+            .collect()
+    }
+
+    /// Every method key of the program: `H.m` and `.m` for each method.
+    pub fn method_keys(program: &Program) -> Vec<Name> {
+        let mut keys = Vec::new();
+        for imp in &program.impls {
+            let head = head_of_ty(&imp.ty).unwrap_or_default();
+            for meth in &imp.methods {
+                keys.push(format!("{head}.{}", meth.name));
+                keys.push(format!(".{}", meth.name));
+            }
+        }
+        keys.sort();
+        keys.dedup();
+        keys
+    }
+
+    /// Whether `name` is one of the prelude's Bridger-written functions
+    /// (`min`, `max`, `minimum`, `maximum`, `len` from M8): trusted to be
+    /// total, so they are exempt from the recursion and higher-order
+    /// checks, though the methods they reach are judged like any other.
+    pub fn is_prelude_fn(program: &Program, name: &str) -> bool {
+        matches!(program.decls.get(name), Some(Decl::Fn(..)))
+            && program.spans.get(name).is_some_and(|s| s.src == SrcId(0))
+    }
+
+    /// The `impl` methods behind a key, with the type each extends.
+    fn methods_of<'a>(program: &'a Program, key: &str) -> Methods<'a> {
+        let Some((head, m)) = key.split_once('.') else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for imp in &program.impls {
+            if !head.is_empty() && head_of_ty(&imp.ty).as_deref() != Some(head) {
+                continue;
+            }
+            out.extend(
+                imp.methods
+                    .iter()
+                    .filter(|x| x.name == m)
+                    .map(|x| (&imp.ty, x)),
+            );
+        }
+        out
+    }
+
+    /// Whether some `impl` (for `head`, if given) provides `m`.
+    fn provides(program: &Program, head: Option<&str>, m: &str) -> bool {
+        program.impls.iter().any(|imp| {
+            head.is_none_or(|h| head_of_ty(&imp.ty).as_deref() == Some(h))
+                && imp.methods.iter().any(|x| x.name == m)
+        })
+    }
+
+    /// The head key of a written type, as an `impl` extends it.
+    fn head_of_ty(ty: &Ty) -> Option<String> {
+        Some(match &ty.kind {
+            TyKind::Int => "Int".to_string(),
+            TyKind::Bool => "Bool".to_string(),
+            TyKind::Str => "String".to_string(),
+            TyKind::Unit => "()".to_string(),
+            TyKind::List(_) => "[]".to_string(),
+            TyKind::Named(n, _) => n.clone(),
+            _ => return None,
+        })
+    }
+
+    /// Whether `head` is a type an `impl` can extend (no type parameter).
+    fn is_head(program: &Program, head: &str) -> bool {
+        matches!(head, "Int" | "Bool" | "String" | "()" | "[]")
+            || matches!(
+                program.decls.get(head),
+                Some(Decl::Struct(..) | Decl::Type(..))
+            )
+    }
+
+    /// The head of a receiver the declarations settle, if they do.
+    fn receiver_head(program: &Program, recv: &Expr, types: &Types) -> Head {
+        let head = match recv {
+            Expr::Var(x, _) => head_of_ty(types.get(x)?)?,
+            Expr::Lit(Lit::Int(_), _) => "Int".to_string(),
+            Expr::Lit(Lit::Bool(_), _) => "Bool".to_string(),
+            Expr::Lit(Lit::Str(_), _) => "String".to_string(),
+            Expr::Lit(Lit::Unit, _) => "()".to_string(),
+            Expr::Ctor(n, a, _) if a.is_empty() && is_head(program, n) => n.clone(),
+            Expr::Struct(name, _, _) => name.clone(),
+            Expr::Field(e, f, _) => {
+                let s = receiver_head(program, e, types)?;
+                let Some(Decl::Struct(_, fields)) = program.decls.get(&s) else {
+                    return None;
+                };
+                head_of_ty(&fields.iter().find(|fd| fd.name == *f)?.ty)?
+            }
+            _ => return None,
+        };
+        is_head(program, &head).then_some(head)
+    }
+
+    /// The declared types in force at `span`: those of the declaration
+    /// whose body contains it, less every name that body rebinds.
+    fn enclosing_types(program: &Program, span: Span) -> Types {
+        let inside = |e: &Expr| {
+            let s = e.span();
+            s.src == span.src && s.start <= span.start && span.end <= s.end
+        };
+        let mut found: Option<Roots> = None;
+        for decl in program.decls.values() {
+            if let Decl::Fn(_, params, _, body) = decl {
+                if inside(body) {
+                    let b = params.iter().map(|p| (p.name.clone(), p.ty.clone()));
+                    found = Some((vec![&**body], b.collect()));
+                }
+            }
+        }
+        for imp in &program.impls {
+            for meth in imp.methods.iter().filter(|x| inside(&x.body)) {
+                let mut b = vec![("self".to_string(), imp.ty.clone())];
+                let ps = meth.params.iter();
+                b.extend(ps.map(|p| (p.name.clone(), p.ty.with_self(&imp.ty))));
+                found = Some((vec![&meth.body], b));
+            }
+        }
+        for rule in &program.rules {
+            if rule.body.iter().any(inside) {
+                let b = generator_types(program, rule);
+                found = Some((rule.body.iter().collect(), b));
+            }
+        }
+        let Some((roots, bindings)) = found else {
+            return HashMap::new();
+        };
+        let mut rebound = HashSet::new();
+        for r in roots {
+            bound_names(r, &mut rebound);
+        }
+        bindings
+            .into_iter()
+            .filter(|(x, _)| !rebound.contains(x))
+            .collect()
+    }
+
+    /// A rule's generator-bound variables at their columns' types.
+    fn generator_types(program: &Program, rule: &Rule) -> Vec<(Name, Ty)> {
+        let mut out: Vec<(Name, Ty)> = Vec::new();
+        for conjunct in &rule.body {
+            let Expr::Call(callee, args, _) = conjunct else {
+                continue;
+            };
+            let Expr::Var(rel, _) = &**callee else {
+                continue;
+            };
+            let Some(Decl::Relation(tys)) = program.decls.get(rel) else {
+                continue;
+            };
+            for (a, ty) in args.iter().zip(tys) {
+                if let Expr::Var(x, _) = a {
+                    if !out.iter().any(|(y, _)| y == x) {
+                        out.push((x.clone(), ty.clone()));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The names `e` binds within itself.
+    fn bound_names(e: &Expr, out: &mut HashSet<Name>) {
+        match e {
+            Expr::Block(stmts, _, _) => {
+                for s in stmts {
+                    if let Stmt::Let(x, ..) = s {
+                        out.insert(x.clone());
+                    }
+                }
+            }
+            Expr::Lambda(ps, _, _) => out.extend(ps.iter().map(|p| p.name.clone())),
+            Expr::Match(_, arms, _) => {
+                for arm in arms {
+                    out.extend(arm.pat.binders());
+                }
+            }
+            Expr::For(x, ..) => {
+                out.insert(x.clone());
+            }
+            Expr::ForQuery(q, ..) => {
+                for a in &q.args {
+                    if let QArg::Hole(Some(x)) = a {
+                        out.insert(x.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+        for c in children(e) {
+            bound_names(c, out);
+        }
+    }
+
+    /// The immediate subexpressions of `e`.
+    fn children(e: &Expr) -> Vec<&Expr> {
+        let mut cs: Vec<&Expr> = Vec::new();
+        match e {
+            Expr::Lit(..) | Expr::Var(..) => {}
+            Expr::Unary(_, e1, _)
+            | Expr::Field(e1, _, _)
+            | Expr::Proj(e1, _, _)
+            | Expr::Return(e1, _)
+            | Expr::Try(e1, _)
+            | Expr::Lambda(_, e1, _) => cs.push(e1),
+            Expr::Binary(_, l, r, _) | Expr::Assign(l, r, _) => {
+                cs.extend([&**l, &**r]);
+            }
+            Expr::If(c, t, els, _) => {
+                cs.extend([&**c, &**t]);
+                cs.extend(els.as_deref());
+            }
+            Expr::While(c, b, _) | Expr::For(_, c, b, _) => cs.extend([&**c, &**b]),
+            Expr::Call(f, args, _) | Expr::Method(f, _, args, _) => {
+                cs.push(f);
+                cs.extend(args.iter());
+            }
+            Expr::Tuple(es, _) | Expr::List(es, _) | Expr::Ctor(_, es, _) => {
+                cs.extend(es);
+            }
+            Expr::Struct(_, fields, _) => cs.extend(fields.iter().map(|(_, e)| e)),
+            Expr::Match(scrut, arms, _) => {
+                cs.push(scrut);
+                for a in arms {
+                    cs.extend(a.guard.as_ref());
+                    cs.push(&a.body);
+                }
+            }
+            Expr::Block(stmts, tail, _) => {
+                for s in stmts {
+                    match s {
+                        Stmt::Let(_, _, e1, _) | Stmt::Expr(e1) => cs.push(e1),
+                    }
+                }
+                cs.extend(tail.as_deref());
+            }
+            Expr::ForQuery(q, b, _) => {
+                cs.extend(query_args(q));
+                cs.push(b);
+            }
+            Expr::Relation(rel, _) => match rel {
+                Rel::Add(q) | Rel::Solutions(q) | Rel::Query(q) => {
+                    cs.extend(query_args(q));
+                }
+                Rel::Clear(_) => {}
+            },
+        }
+        cs
+    }
+
+    /// The bound (non-hole) arguments of a query.
+    fn query_args(q: &crate::ast::Query) -> impl Iterator<Item = &Expr> {
+        q.args.iter().filter_map(|a| match a {
+            QArg::Expr(e) => Some(e),
+            QArg::Hole(_) => None,
+        })
+    }
+}

@@ -521,3 +521,39 @@ fn eval_binary(op: BinOp, left: Value, right: Value, span: Span) -> Result<Value
         BinOp::And | BinOp::Or => unreachable!("short-circuit operators are handled in eval_expr"),
     }
 }
+
+mod head {
+    use crate::ast::Decl;
+    use crate::interp::value::Value;
+    use crate::interp::Interpreter;
+
+    impl Interpreter {
+        /// The key of `v`'s head in `self.methods`: a struct's name, the
+        /// name a `Value::Type` carries, the type that declares a
+        /// constructor, or a built-in head ("Int", "Bool", "String", "()",
+        /// "[]"). A tuple, reference, closure, or relation has no head.
+        pub fn head_key(&self, v: &Value) -> Option<String> {
+            let key = match v {
+                Value::Struct(n, _) | Value::Type(n) => n.clone(),
+                Value::Ctor(c, _) => self.declaring_type(c)?,
+                Value::Int(_) => "Int".to_string(),
+                Value::Bool(_) => "Bool".to_string(),
+                Value::Str(_) => "String".to_string(),
+                Value::Unit => "()".to_string(),
+                Value::List(_) => "[]".to_string(),
+                _ => return None,
+            };
+            Some(key)
+        }
+
+        /// The name of the `type` declaration with a constructor `c`.
+        fn declaring_type(&self, c: &str) -> Option<String> {
+            let declares = |d: &Decl| match d {
+                Decl::Type(_, vs) => vs.iter().any(|x| x.name == c),
+                _ => false,
+            };
+            let (name, _) = self.program.decls.iter().find(|(_, d)| declares(d))?;
+            Some(name.clone())
+        }
+    }
+}

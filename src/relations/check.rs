@@ -23,9 +23,35 @@
 
 use self::helpers::{bound_names, free_vars, subexprs};
 use super::RuleError;
-use crate::ast::{Decl, Expr, Lit, Name, Param, Program, Rel, Rule, SrcId, Term, Ty, TyKind, UnOp};
+use crate::ast::{
+    Decl, Expr, Generics, Lit, Name, Param, Program, Rel, Rule, Span, SrcId, Term, Ty, TyKind,
+    UnOp, Variant,
+};
 use crate::interp::prelude::native_names;
 use std::collections::{HashMap, HashSet};
+
+/// Find a constructor's enclosing type, type parameters, and variant declaration.
+pub(crate) fn constructor_decl<'p>(
+    program: &'p Program,
+    name: &str,
+) -> Option<(&'p Name, &'p Generics, &'p Variant)> {
+    program.decls.iter().find_map(|(head, decl)| match decl {
+        Decl::Type(generics, variants) => variants
+            .iter()
+            .find_map(|variant| (variant.name == name).then_some((head, generics, variant))),
+        _ => None,
+    })
+}
+
+/// The static type shared by every literal of this kind.
+pub(crate) fn literal_type(lit: &Lit) -> Ty {
+    match lit {
+        Lit::Int(_) => Ty::int(),
+        Lit::Bool(_) => Ty::bool(),
+        Lit::Str(_) => Ty::str(),
+        Lit::Unit => Ty::unit(),
+    }
+}
 
 /// If `e` is a direct call to a declared relation, returns its name and
 /// unevaluated arguments. Returns `None` for any other expression.
@@ -195,32 +221,12 @@ pub fn check_range_restriction(
 /// `generators` is `check_generators`'s answer for this rule.
 pub fn check_pure(program: &Program, rule: &Rule, generators: &[bool]) -> Result<(), RuleError> {
     let purity = Purity::new(program);
-    let mut scope = PurityScope::default();
-    for conjunct in &rule.body {
-        if let Some((name, args)) = as_generator(program, conjunct) {
-            if let Some(Decl::Relation(columns)) = program.decls.get(name) {
-                for (arg, ty) in args.iter().zip(columns) {
-                    if let Expr::Var(x, _) = arg {
-                        scope.locals.insert(x.clone());
-                        scope.types.insert(x.clone(), ty.clone());
-                    }
-                }
-            }
-        }
-    }
-    for conjunct in &rule.body {
-        scope.hide_bindings(conjunct);
-    }
+    let scope = PurityScope::for_rule(program, rule);
     for (filter, _) in rule.body.iter().zip(generators).filter(|(_, g)| !**g) {
         let span = filter.span();
 
         let reached = purity.reached(filter, &scope);
-        if let Some(name) = reached.iter().find(|k| purity.higher_order(k)) {
-            return Err(RuleError::HigherOrder {
-                name: name.clone(),
-                span,
-            });
-        }
+        purity.check_higher_order(&reached, span)?;
         if let Some(witness) = purity.effect(filter, &scope, &[]) {
             return Err(RuleError::Impure { span, witness });
         }
@@ -270,13 +276,33 @@ fn has_fn_type(ty: &Ty) -> bool {
 }
 
 /// Locals for call classification, and declared types safe to use for receivers.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct PurityScope {
     locals: HashSet<Name>,
     types: HashMap<Name, Ty>,
 }
 
 impl PurityScope {
+    fn for_rule(program: &Program, rule: &Rule) -> Self {
+        let mut scope = Self::default();
+        for conjunct in &rule.body {
+            if let Some((name, args)) = as_generator(program, conjunct) {
+                if let Some(Decl::Relation(columns)) = program.decls.get(name) {
+                    for (arg, ty) in args.iter().zip(columns) {
+                        if let Expr::Var(x, _) = arg {
+                            scope.locals.insert(x.clone());
+                            scope.types.insert(x.clone(), ty.clone());
+                        }
+                    }
+                }
+            }
+        }
+        for conjunct in &rule.body {
+            scope.hide_bindings(conjunct);
+        }
+        scope
+    }
+
     fn hide_bindings(&mut self, expr: &Expr) {
         for name in bound_names(expr) {
             self.types.remove(&name);
@@ -422,26 +448,10 @@ impl<'p> Purity<'p> {
     fn receiver_type(&self, e: &Expr, scope: &PurityScope) -> Option<Ty> {
         match e {
             Expr::Var(x, _) if scope.locals.contains(x) => scope.types.get(x).cloned(),
-            Expr::Var(x, _) => match x.as_str() {
-                "Int" => Some(Ty::int()),
-                "Bool" => Some(Ty::bool()),
-                "String" => Some(Ty::str()),
-                _ if matches!(
-                    self.program.decls.get(x),
-                    Some(Decl::Struct(..) | Decl::Type(..))
-                ) =>
-                {
-                    Some(Ty::named(x.clone(), vec![]))
-                }
-                _ => None,
-            },
+            Expr::Var(x, _) => self.type_name(x),
+            Expr::Ctor(x, args, _) if args.is_empty() => self.type_name(x),
             Expr::Struct(x, ..) => Some(Ty::named(x.clone(), vec![])),
-            Expr::Lit(lit, _) => Some(match lit {
-                Lit::Int(_) => Ty::int(),
-                Lit::Bool(_) => Ty::bool(),
-                Lit::Str(_) => Ty::str(),
-                Lit::Unit => Ty::unit(),
-            }),
+            Expr::Lit(lit, _) => Some(literal_type(lit)),
             Expr::Field(recv, field, _) => {
                 let ty = self.receiver_type(recv, scope)?;
                 let TyKind::Named(name, args) = &ty.kind else {
@@ -463,6 +473,22 @@ impl<'p> Purity<'p> {
                         .ty
                         .substitute(&substitutions),
                 )
+            }
+            _ => None,
+        }
+    }
+
+    fn type_name(&self, x: &Name) -> Option<Ty> {
+        match x.as_str() {
+            "Int" => Some(Ty::int()),
+            "Bool" => Some(Ty::bool()),
+            "String" => Some(Ty::str()),
+            _ if matches!(
+                self.program.decls.get(x),
+                Some(Decl::Struct(..) | Decl::Type(..))
+            ) =>
+            {
+                Some(Ty::named(x.clone(), vec![]))
             }
             _ => None,
         }
@@ -652,6 +678,16 @@ impl<'p> Purity<'p> {
             .any(|b| !b.trusted && b.higher_order)
     }
 
+    fn check_higher_order(&self, reached: &[Name], span: Span) -> Result<(), RuleError> {
+        if let Some(name) = reached.iter().find(|name| self.higher_order(name)) {
+            return Err(RuleError::HigherOrder {
+                name: name.clone(),
+                span,
+            });
+        }
+        Ok(())
+    }
+
     /// Whether `key` can reach itself.
     fn recursive(&self, key: &str) -> bool {
         if self.bodies[key].iter().all(|b| b.trusted) {
@@ -683,8 +719,52 @@ impl<'p> Purity<'p> {
 /// guard runs once per arm and need not be total. Reports
 /// `ImpureGuard { witness }`.
 pub fn check_guards(program: &Program) -> Result<(), RuleError> {
-    let _ = program;
-    todo_m7!("check_guards: every match guard in the program is pure")
+    fn visit(purity: &Purity<'_>, expr: &Expr, scope: &PurityScope) -> Result<(), RuleError> {
+        if let Expr::Match(_, arms, _) = expr {
+            for guard in arms.iter().filter_map(|arm| arm.guard.as_ref()) {
+                let span = guard.span();
+                purity.check_higher_order(&purity.reached(guard, scope), span)?;
+                if let Some(witness) = purity.effect(guard, scope, &[]) {
+                    return Err(RuleError::ImpureGuard { span, witness });
+                }
+            }
+        }
+        for child in subexprs(expr) {
+            visit(purity, child, scope)?;
+        }
+        Ok(())
+    }
+
+    let purity = Purity::new(program);
+    let mut bodies = Vec::new();
+    for decl in program.decls.values() {
+        match decl {
+            Decl::Fn(_, params, _, expr) => {
+                let body = Body::new(expr, params, None, false);
+                bodies.push((body.expr, body.scope));
+            }
+            Decl::Global(_, expr) => {
+                let body = Body::new(expr, &[], None, false);
+                bodies.push((body.expr, body.scope));
+            }
+            _ => {}
+        }
+    }
+    for imp in &program.impls {
+        for method in &imp.methods {
+            let body = Body::new(&method.body, &method.params, Some(&imp.ty), false);
+            bodies.push((body.expr, body.scope));
+        }
+    }
+    for rule in &program.rules {
+        let scope = PurityScope::for_rule(program, rule);
+        bodies.extend(rule.body.iter().map(|expr| (expr, scope.clone())));
+    }
+    bodies.sort_by_key(|(expr, _)| (expr.span().src.0, expr.span().start));
+    for (expr, scope) in bodies {
+        visit(&purity, expr, &scope)?;
+    }
+    Ok(())
 }
 
 /// Provided helpers (Milestone M6): walks over expressions that no rule

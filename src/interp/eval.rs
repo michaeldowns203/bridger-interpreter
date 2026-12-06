@@ -29,11 +29,15 @@
 
 use super::{type_of, Closure, Interpreter, RuntimeError};
 use super::{Control, Env, Loc, Value};
-use crate::ast::{BinOp, Decl, Expr, Name, Pattern, QArg, Query, Rel, Span, Stmt, Ty, UnOp};
+use crate::ast::{
+    BinOp, Decl, Expr, Method, Name, Pattern, QArg, Query, Rel, Span, Stmt, Ty, UnOp,
+};
+use crate::interp::prelude::{builtin_method, BuiltinId};
 use crate::interp::value::{uncomparable, List};
 use crate::relations::check::constructor_decl;
 use crate::relations::engine::{lit_value, named_holes};
 use crate::relations::Subst;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 /// One solution's value from its named holes: `()` for none, the value for
@@ -209,16 +213,7 @@ impl Interpreter {
                                 local_env = local_env.extend(param.clone(), arg_value);
                             }
 
-                            self.enter_call(*span).map_err(Control::Raise)?;
-                            let outcome = self.eval_expr(body, &local_env);
-                            self.leave_call();
-                            match outcome {
-                                Ok(value) => Ok(value),
-                                Err(control) => match control {
-                                    Control::Return(value) => Ok(value),
-                                    Control::Raise(error) => Err(Control::from(error)),
-                                },
-                            }
+                            self.eval_body(body, &local_env, *span)
                         }
                     }
                 }
@@ -346,7 +341,23 @@ impl Interpreter {
                 if let Value::Ctor(name, args) = &value {
                     match (name.as_str(), args.as_ref()) {
                         ("Ok" | "Some", [inner]) => return Ok(inner.clone()),
-                        ("Err", [_]) | ("None", []) => return Err(Control::Return(value)),
+                        ("Err", [payload]) => {
+                            if let Some(method) = self.conversions.get(span).cloned() {
+                                let converted = self.eval_method(
+                                    &method,
+                                    None,
+                                    vec![payload.clone()],
+                                    env,
+                                    *span,
+                                )?;
+                                return Err(Control::Return(Value::Ctor(
+                                    name.clone(),
+                                    Rc::from([converted]),
+                                )));
+                            }
+                            return Err(Control::Return(value));
+                        }
+                        ("None", []) => return Err(Control::Return(value)),
                         _ => {}
                     }
                 }
@@ -354,9 +365,117 @@ impl Interpreter {
             }
 
             // ---- M8: objects ----
-            Expr::Struct(..) => todo_m8!("E-Struct"),
-            Expr::Field(..) => todo_m8!("E-Field (struct field access)"),
-            Expr::Method(..) => todo_m8!("E-Method (head-type dispatch)"),
+            Expr::Struct(name, fields, span) => {
+                let mut values = Vec::with_capacity(fields.len());
+                for (field, expr) in fields {
+                    values.push((field.clone(), self.eval_expr(expr, env)?));
+                }
+                let mut by_name = HashMap::new();
+                for (field, value) in values {
+                    if by_name.insert(field.clone(), value).is_some() {
+                        return Err(RuntimeError::DuplicateField { field, span: *span }.into());
+                    }
+                }
+                let Some(Decl::Struct(_, declared)) = self.program.decls.get(name) else {
+                    return Err(RuntimeError::NotAStruct {
+                        name: name.clone(),
+                        span: *span,
+                    }
+                    .into());
+                };
+                let mut ordered = Vec::with_capacity(declared.len());
+                for field in declared {
+                    let value =
+                        by_name
+                            .remove(&field.name)
+                            .ok_or_else(|| RuntimeError::MissingField {
+                                field: field.name.clone(),
+                                span: *span,
+                            })?;
+                    ordered.push((field.name.clone(), value));
+                }
+                if let Some((field, _)) = fields.iter().find(|(f, _)| by_name.contains_key(f)) {
+                    return Err(RuntimeError::NoSuchField {
+                        field: field.clone(),
+                        span: *span,
+                    }
+                    .into());
+                }
+                Ok(Value::Struct(name.clone(), Rc::from(ordered)))
+            }
+            Expr::Field(recv, field, span) => {
+                if let Value::Struct(_, fields) = self.eval_expr(recv, env)? {
+                    if let Some((_, value)) = fields.iter().find(|(f, _)| f == field) {
+                        return Ok(value.clone());
+                    }
+                }
+                Err(RuntimeError::NoSuchField {
+                    field: field.clone(),
+                    span: *span,
+                }
+                .into())
+            }
+            Expr::Method(recv, name, args, span) => {
+                let receiver = self.eval_expr(recv, env)?;
+                let mut values = self.eval_elements(args, env)?;
+                let head = self.head_key(&receiver);
+                let method = self.conversions.get(span).cloned().or_else(|| {
+                    head.as_ref()
+                        .and_then(|h| self.methods.get(&(h.clone(), name.clone())).cloned())
+                });
+                if let Some(method) = method {
+                    let recv_is_type = matches!(receiver, Value::Type(_));
+                    if recv_is_type && method.has_self {
+                        return Err(RuntimeError::NoReceiver {
+                            method: name.clone(),
+                            span: *span,
+                        }
+                        .into());
+                    }
+                    if !recv_is_type && !method.has_self {
+                        return Err(RuntimeError::NotAMethod {
+                            method: name.clone(),
+                            ty: head.unwrap_or_default(),
+                            span: *span,
+                        }
+                        .into());
+                    }
+                    let receiver = method.has_self.then_some(receiver);
+                    self.eval_method(&method, receiver, values, env, *span)
+                } else if let Some(native) = builtin_receiver_method(&receiver, name) {
+                    if matches!(receiver, Value::Type(_)) {
+                        return Err(RuntimeError::NoReceiver {
+                            method: name.clone(),
+                            span: *span,
+                        }
+                        .into());
+                    }
+                    values.insert(0, receiver);
+                    // The primitive counts its receiver; a method diagnostic
+                    // counts only the arguments written by the caller.
+                    self.eval_prelude(native, values, *span).map_err(|error| {
+                        match error {
+                            RuntimeError::ArityMismatch {
+                                expected,
+                                found,
+                                span,
+                            } => RuntimeError::ArityMismatch {
+                                expected: expected - 1,
+                                found: found - 1,
+                                span,
+                            },
+                            other => other,
+                        }
+                        .into()
+                    })
+                } else {
+                    Err(RuntimeError::NoSuchMethod {
+                        method: name.clone(),
+                        span: *span,
+                    }
+                    .into())
+                }
+            }
         }
     }
 
@@ -367,6 +486,59 @@ impl Interpreter {
             values.push(self.eval_expr(element, env)?);
         }
         Ok(values)
+    }
+
+    /// A shared call boundary for closures, methods, and `From` conversions.
+    fn eval_body(&mut self, body: &Expr, env: &Env, span: Span) -> Result<Value, Control> {
+        self.enter_call(span)?;
+        let outcome = self.eval_expr(body, env);
+        self.leave_call();
+        match outcome {
+            Ok(value) | Err(Control::Return(value)) => Ok(value),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Methods and conversions see globals and their bindings, never caller locals.
+    fn eval_method(
+        &mut self,
+        method: &Method,
+        receiver: Option<Value>,
+        args: Vec<Value>,
+        env: &Env,
+        span: Span,
+    ) -> Result<Value, Control> {
+        if args.len() != method.params.len() {
+            return Err(RuntimeError::ArityMismatch {
+                expected: method.params.len(),
+                found: args.len(),
+                span,
+            }
+            .into());
+        }
+        let mut local = env.root();
+        if let Some(receiver) = receiver {
+            local = local.extend("self".into(), receiver);
+        }
+        for (param, arg) in method.params.iter().zip(args) {
+            local = local.extend(param.name.clone(), arg);
+        }
+        self.eval_body(&method.body, &local, span)
+    }
+}
+
+/// Looks up a built-in method by name. For a type name such as `String`,
+/// uses a sample value only for lookup so the caller can report `NoReceiver`
+/// if the method requires an instance.
+fn builtin_receiver_method(receiver: &Value, name: &str) -> Option<BuiltinId> {
+    match receiver {
+        Value::Type(ty) => match ty.as_str() {
+            "Int" => builtin_method(&Value::Int(0), name),
+            "Bool" => builtin_method(&Value::Bool(false), name),
+            "String" => builtin_method(&Value::Str(Rc::from("")), name),
+            _ => None,
+        },
+        instance => builtin_method(instance, name),
     }
 }
 

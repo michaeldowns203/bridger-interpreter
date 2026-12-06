@@ -60,6 +60,13 @@ impl Checker {
 
     /// Check the expression’s inferred type against the type required by its context, then resolve and record it.
     fn finish_expr(&mut self, ty: Ty, expected: Option<&Ty>, span: Span) -> Result<Ty, TyError> {
+        // A leaving expression has no ordinary result to constrain. Its parts
+        // have already been checked, including the value actually returned.
+        let ty = if self.is_diverging(span) {
+            self.fresh_meta()
+        } else {
+            ty
+        };
         if let Some(exp) = expected {
             self.unify(&ty, exp, span)?;
         }
@@ -273,7 +280,6 @@ impl Checker {
                 }
                 let ty = match tail {
                     Some(e) => self.check_expr(e, &cx, expected)?,
-                    None if leaves => self.fresh_meta(),
                     None => Ty::unit(),
                 };
                 if tail.as_ref().is_some_and(|e| self.is_diverging(e.span())) {
@@ -335,8 +341,7 @@ impl Checker {
                     .ok_or(TyError::ReturnOutsideFunction { span: *span })?;
                 self.check_expr(e, ctx, Some(&ret))?;
                 self.record_diverging(*span);
-                let ty = self.fresh_meta();
-                self.finish_expr(ty, expected, *span)
+                self.finish_expr(ret, expected, *span)
             }
             Expr::Lambda(params, body, span) => {
                 let exp = expected.map(|ty| self.resolve(ty));
@@ -514,8 +519,7 @@ impl Checker {
                 let operand_ty = self.check_expr(operand, ctx, None)?;
                 if self.is_diverging(operand.span()) {
                     self.dead_after(operand.span(), *span);
-                    let ty = self.fresh_meta();
-                    return self.finish_expr(ty, expected, *span);
+                    return self.finish_expr(operand_ty, expected, *span);
                 }
                 let operand_ty = self.resolve(&operand_ty);
                 let (name, args) = match &operand_ty.kind {
@@ -559,20 +563,190 @@ impl Checker {
                     self.note_try_pinned(id);
                 }
                 if name == "Result" {
-                    self.unify(&args[1], &ret_args[1], *span)
-                        .map_err(|_| TyError::Mismatch {
-                            expected: self.resolve(&ret_args[1]),
-                            found: self.resolve(&args[1]),
-                            span: *span,
-                        })?;
+                    // A failed structural unification may have solved some metas.
+                    // Conversion lookup must see the original pair of error types.
+                    let saved = self.metas.clone();
+                    if self.unify(&args[1], &ret_args[1], *span).is_err() {
+                        self.metas = saved;
+                        let have = self.resolve(&args[1]);
+                        let want = self.resolve(&ret_args[1]);
+                        if let Some(from) = self.find_from(&have, &want, *span) {
+                            self.record_conversion(*span, from);
+                        } else {
+                            return Err(TyError::Mismatch {
+                                expected: want,
+                                found: have,
+                                span: *span,
+                            });
+                        }
+                    }
                 }
                 self.finish_expr(args[0].clone(), expected, *span)
             }
 
             // ---- M8: objects ----
-            Expr::Struct(..) => todo_m8!("T-Struct"),
-            Expr::Field(..) => todo_m8!("T-Field"),
-            Expr::Method(..) => todo_m8!("T-Method (dispatch on the receiver's type; bounds)"),
+            Expr::Struct(name, fields, span) => {
+                let (generics, declared) = self.struct_decl(name).ok_or_else(|| {
+                    if self.decl(name).is_some() {
+                        TyError::NotAStruct {
+                            name: name.clone(),
+                            span: *span,
+                        }
+                    } else {
+                        TyError::UnknownType {
+                            name: name.clone(),
+                            span: *span,
+                        }
+                    }
+                })?;
+                let seen = unique_field_names(fields, Expr::span)?;
+                if let Some(field) = declared.iter().find(|f| !seen.contains(&f.name)) {
+                    return Err(TyError::MissingField {
+                        field: field.name.clone(),
+                        span: *span,
+                    });
+                }
+                let (ty, sub) = self.instantiate_struct(name, &generics, expected, *span)?;
+                let mut leaves = false;
+                for (field, value) in fields {
+                    let declaration =
+                        declared.iter().find(|f| &f.name == field).ok_or_else(|| {
+                            TyError::NoSuchField {
+                                field: field.clone(),
+                                span: value.span(),
+                            }
+                        })?;
+                    self.check_expr(value, ctx, Some(&declaration.ty.substitute(&sub)))?;
+                    if !leaves && self.is_diverging(value.span()) {
+                        leaves = true;
+                        self.dead_after(value.span(), *span);
+                    }
+                }
+                self.finish_expr(ty, expected, *span)
+            }
+            Expr::Field(recv, field, span) => {
+                let ty = self.check_expr(recv, ctx, None)?;
+                if self.is_diverging(recv.span()) {
+                    self.dead_after(recv.span(), *span);
+                    return self.finish_expr(ty, expected, *span);
+                }
+                let ty = self.resolve(&ty);
+                let result = match &ty.kind {
+                    TyKind::Meta(_) => self.undetermined(*span)?,
+                    TyKind::Named(name, args) if self.struct_decl(name).is_some() => {
+                        let (generics, declared) = self.struct_decl(name).unwrap();
+                        let declaration =
+                            declared.iter().find(|f| &f.name == field).ok_or_else(|| {
+                                TyError::NoSuchField {
+                                    field: field.clone(),
+                                    span: *span,
+                                }
+                            })?;
+                        let sub = generics
+                            .params
+                            .iter()
+                            .map(|p| p.name.clone())
+                            .zip(args.iter().cloned())
+                            .collect();
+                        declaration.ty.substitute(&sub)
+                    }
+                    _ => {
+                        return Err(TyError::FieldOfNonStruct {
+                            field: field.clone(),
+                            found: ty,
+                            span: *span,
+                        })
+                    }
+                };
+                self.finish_expr(result, expected, *span)
+            }
+            Expr::Method(recv, method, args, span) => {
+                let associated_ty = if let Expr::Ctor(name, es, _) = &**recv {
+                    if es.is_empty() {
+                        if self.type_params.contains(name) {
+                            return Err(TyError::TypeParamCall {
+                                name: name.clone(),
+                                span: *span,
+                            });
+                        }
+                        self.type_receiver(name)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let associated = associated_ty.is_some();
+                let recv_ty = match associated_ty {
+                    Some(ty) => ty,
+                    None => self.check_expr(recv, ctx, None)?,
+                };
+                if self.is_diverging(recv.span()) {
+                    self.dead_after(recv.span(), *span);
+                    for arg in args {
+                        self.check_expr(arg, ctx, None)?;
+                    }
+                    return self.finish_expr(recv_ty, expected, *span);
+                }
+                let recv_ty = self.resolve(&recv_ty);
+                if matches!(recv_ty.kind, TyKind::Meta(_)) {
+                    let ty = self.undetermined(*span)?;
+                    return self.finish_expr(ty, expected, *span);
+                }
+                let found = self.find_method(&recv_ty, method, args, ctx, *span)?;
+                let Some(found) = found else {
+                    if !associated {
+                        if let TyKind::Named(name, _) = &recv_ty.kind {
+                            if self
+                                .struct_decl(name)
+                                .is_some_and(|(_, fs)| fs.iter().any(|f| &f.name == method))
+                            {
+                                return Err(TyError::FieldNotMethod {
+                                    field: method.clone(),
+                                    ty: name.clone(),
+                                    span: *span,
+                                });
+                            }
+                        }
+                    }
+                    return Err(TyError::NoSuchMethod {
+                        method: method.clone(),
+                        span: *span,
+                    });
+                };
+                if associated && found.has_self {
+                    return Err(TyError::NoReceiver {
+                        method: method.clone(),
+                        span: *span,
+                    });
+                }
+                if !associated && !found.has_self {
+                    return Err(TyError::NotAMethod {
+                        method: method.clone(),
+                        ty: found.ty,
+                        is_param: found.is_param,
+                        span: *span,
+                    });
+                }
+                let (params, ret) = self.method_sig(&found, &recv_ty, method, *span)?;
+                if params.len() != args.len() {
+                    return Err(TyError::ArityMismatch {
+                        callee: method.clone(),
+                        expected: params.len(),
+                        found: args.len(),
+                        span: *span,
+                    });
+                }
+                let mut leaves = false;
+                for (arg, param) in args.iter().zip(&params) {
+                    self.check_expr(arg, ctx, Some(param))?;
+                    if !leaves && self.is_diverging(arg.span()) {
+                        leaves = true;
+                        self.dead_after(arg.span(), *span);
+                    }
+                }
+                self.finish_expr(ret, expected, *span)
+            }
         }
     }
 
@@ -934,15 +1108,7 @@ impl Checker {
                         })
                     }
                 };
-                let mut seen = HashSet::new();
-                for (field, part) in parts {
-                    if !seen.insert(field) {
-                        return Err(TyError::DuplicateField {
-                            field: field.clone(),
-                            span: part.span(),
-                        });
-                    }
-                }
+                unique_field_names(parts, Pattern::span)?;
                 let (found, sub) = self.instantiate_type(name, &generics, span);
                 self.unify(&found, ty, span)?;
                 for (name, part) in parts {
@@ -1124,6 +1290,22 @@ impl Checker {
             _ => return None,
         })
     }
+}
+
+fn unique_field_names<T>(
+    fields: &[(Name, T)],
+    span_of: impl Fn(&T) -> Span,
+) -> Result<HashSet<&Name>, TyError> {
+    let mut seen = HashSet::new();
+    for (name, part) in fields {
+        if !seen.insert(name) {
+            return Err(TyError::DuplicateField {
+                field: name.clone(),
+                span: span_of(part),
+            });
+        }
+    }
+    Ok(seen)
 }
 
 /// Pair a declaration's parameters with the arguments of a particular type.

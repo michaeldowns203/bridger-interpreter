@@ -24,8 +24,7 @@
 use self::helpers::{bound_names, free_vars, subexprs};
 use super::RuleError;
 use crate::ast::{
-    Decl, Expr, Generics, Lit, Name, Param, Program, Rel, Rule, Span, SrcId, Term, Ty, TyKind,
-    UnOp, Variant,
+    Decl, Expr, Generics, Lit, Name, Program, Rel, Rule, Span, Term, Ty, TyKind, UnOp, Variant,
 };
 use crate::interp::prelude::native_names;
 use std::collections::{HashMap, HashSet};
@@ -232,12 +231,24 @@ pub fn check_pure(program: &Program, rule: &Rule, generators: &[bool]) -> Result
         }
         if let Some(name) = reached.iter().find(|k| purity.recursive(k)) {
             return Err(RuleError::Recursive {
-                name: name.clone(),
+                name: diagnostic_key(name).into(),
                 span,
             });
         }
     }
     Ok(())
+}
+
+/// Both an unknown receiver's explicit `from` and a `?` are reported as
+/// `.from`, but only trait conversions are possible callees of `?`.
+const TRY_CONVERSIONS: &str = ".?";
+
+fn diagnostic_key(key: &str) -> &str {
+    if key == TRY_CONVERSIONS {
+        ".from"
+    } else {
+        key
+    }
 }
 
 /// Whether `name` is an impure native: output, `to_string`, or a reader.
@@ -275,73 +286,43 @@ fn has_fn_type(ty: &Ty) -> bool {
     }
 }
 
-/// Locals for call classification, and declared types safe to use for receivers.
+/// Locals for call classification.
 #[derive(Clone, Default)]
 struct PurityScope {
     locals: HashSet<Name>,
-    types: HashMap<Name, Ty>,
 }
 
 impl PurityScope {
     fn for_rule(program: &Program, rule: &Rule) -> Self {
-        let mut scope = Self::default();
+        let mut locals = generator_vars(program, rule);
         for conjunct in &rule.body {
-            if let Some((name, args)) = as_generator(program, conjunct) {
-                if let Some(Decl::Relation(columns)) = program.decls.get(name) {
-                    for (arg, ty) in args.iter().zip(columns) {
-                        if let Expr::Var(x, _) = arg {
-                            scope.locals.insert(x.clone());
-                            scope.types.insert(x.clone(), ty.clone());
-                        }
-                    }
-                }
-            }
+            locals.extend(bound_names(conjunct));
         }
-        for conjunct in &rule.body {
-            scope.hide_bindings(conjunct);
-        }
-        scope
-    }
-
-    fn hide_bindings(&mut self, expr: &Expr) {
-        for name in bound_names(expr) {
-            self.types.remove(&name);
-            self.locals.insert(name);
-        }
+        Self { locals }
     }
 }
 
-/// A callable's body, its local names, and whether it takes a
-/// function-typed parameter.
+/// A callable's body and the information needed by the purity judgment.
 struct Body<'p> {
     expr: &'p Expr,
     scope: PurityScope,
     higher_order: bool,
-    /// Prelude callables, exempt from the recursion and higher-order checks.
     trusted: bool,
 }
 
 impl<'p> Body<'p> {
-    fn new(expr: &'p Expr, params: &[Param], self_ty: Option<&Ty>, trusted: bool) -> Self {
-        let mut scope = PurityScope::default();
-        for param in params {
-            scope.locals.insert(param.name.clone());
-            let ty = if matches!(param.ty.kind, TyKind::SelfTy) {
-                self_ty.unwrap_or(&param.ty)
-            } else {
-                &param.ty
-            };
-            scope.types.insert(param.name.clone(), ty.clone());
-        }
-        if let Some(ty) = self_ty {
-            scope.locals.insert("self".into());
-            scope.types.insert("self".into(), ty.clone());
-        }
-        scope.hide_bindings(expr);
+    fn new(
+        expr: &'p Expr,
+        names: impl IntoIterator<Item = Name>,
+        higher_order: bool,
+        trusted: bool,
+    ) -> Self {
+        let mut locals = bound_names(expr);
+        locals.extend(names);
         Self {
             expr,
-            scope,
-            higher_order: params.iter().any(|p| has_fn_type(&p.ty)),
+            scope: PurityScope { locals },
+            higher_order,
             trusted,
         }
     }
@@ -365,25 +346,42 @@ impl<'p> Purity<'p> {
         let mut bodies: HashMap<Name, Vec<Body<'p>>> = HashMap::new();
         for (name, decl) in &program.decls {
             if let Decl::Fn(_, params, _, body) = decl {
-                let trusted = program.spans.get(name).is_some_and(|s| s.src == SrcId(0));
-                bodies.insert(name.clone(), vec![Body::new(body, params, None, trusted)]);
+                let trusted = calls::is_prelude_fn(program, name);
+                let names = params.iter().map(|p| p.name.clone());
+                let higher_order = params.iter().any(|p| has_fn_type(&p.ty));
+                bodies.insert(
+                    name.clone(),
+                    vec![Body::new(body, names, higher_order, trusted)],
+                );
             }
         }
-        for imp in &program.impls {
-            let Some(head) = Self::type_head(program, &imp.ty) else {
-                continue;
-            };
-            for method in &imp.methods {
-                bodies
-                    .entry(format!("{head}.{}", method.name))
-                    .or_default()
-                    .push(Body::new(
-                        &method.body,
-                        &method.params,
-                        Some(&imp.ty),
-                        imp.span.src == SrcId(0),
-                    ));
-            }
+        for key in calls::method_keys(program) {
+            let higher_order = calls::method_params(program, &key)
+                .into_iter()
+                .any(has_fn_type);
+            let methods = calls::method_bodies(program, &key)
+                .into_iter()
+                .map(|(expr, names)| Body::new(expr, names, higher_order, false))
+                .collect();
+            bodies.insert(key, methods);
+        }
+        let conversions: Vec<_> = program
+            .impls
+            .iter()
+            .filter(|imp| imp.trait_.as_ref().is_some_and(|tr| tr.name == "From"))
+            .flat_map(|imp| &imp.methods)
+            .filter(|m| m.name == "from")
+            .map(|m| {
+                Body::new(
+                    &m.body,
+                    m.params.iter().map(|p| p.name.clone()),
+                    m.params.iter().any(|p| has_fn_type(&p.ty)),
+                    false,
+                )
+            })
+            .collect();
+        if !conversions.is_empty() {
+            bodies.insert(TRY_CONVERSIONS.into(), conversions);
         }
         let mut purity = Self {
             program,
@@ -425,111 +423,6 @@ impl<'p> Purity<'p> {
         }
     }
 
-    fn type_head(program: &Program, ty: &Ty) -> Option<Name> {
-        Some(match &ty.kind {
-            TyKind::Int => "Int".into(),
-            TyKind::Bool => "Bool".into(),
-            TyKind::Str => "String".into(),
-            TyKind::Unit => "()".into(),
-            TyKind::List(_) => "[]".into(),
-            TyKind::Named(n, _)
-                if matches!(
-                    program.decls.get(n),
-                    Some(Decl::Struct(..) | Decl::Type(..))
-                ) =>
-            {
-                n.clone()
-            }
-            _ => return None,
-        })
-    }
-
-    /// Only declarations settle a receiver; calls and local initializers do not.
-    fn receiver_type(&self, e: &Expr, scope: &PurityScope) -> Option<Ty> {
-        match e {
-            Expr::Var(x, _) if scope.locals.contains(x) => scope.types.get(x).cloned(),
-            Expr::Var(x, _) => self.type_name(x),
-            Expr::Ctor(x, args, _) if args.is_empty() => self.type_name(x),
-            Expr::Struct(x, ..) => Some(Ty::named(x.clone(), vec![])),
-            Expr::Lit(lit, _) => Some(literal_type(lit)),
-            Expr::Field(recv, field, _) => {
-                let ty = self.receiver_type(recv, scope)?;
-                let TyKind::Named(name, args) = &ty.kind else {
-                    return None;
-                };
-                let Decl::Struct(generics, fields) = self.program.decls.get(name)? else {
-                    return None;
-                };
-                let substitutions = generics
-                    .params
-                    .iter()
-                    .zip(args.iter())
-                    .map(|(p, t)| (p.name.clone(), t.clone()))
-                    .collect();
-                Some(
-                    fields
-                        .iter()
-                        .find(|f| f.name == *field)?
-                        .ty
-                        .substitute(&substitutions),
-                )
-            }
-            _ => None,
-        }
-    }
-
-    fn type_name(&self, x: &Name) -> Option<Ty> {
-        match x.as_str() {
-            "Int" => Some(Ty::int()),
-            "Bool" => Some(Ty::bool()),
-            "String" => Some(Ty::str()),
-            _ if matches!(
-                self.program.decls.get(x),
-                Some(Decl::Struct(..) | Decl::Type(..))
-            ) =>
-            {
-                Some(Ty::named(x.clone(), vec![]))
-            }
-            _ => None,
-        }
-    }
-
-    fn method_key(&self, recv: &Expr, method: &str, scope: &PurityScope) -> Name {
-        let head = self
-            .receiver_type(recv, scope)
-            .and_then(|ty| Self::type_head(self.program, &ty))
-            .unwrap_or_default();
-        format!("{head}.{method}")
-    }
-
-    fn conversions(&self) -> Vec<Name> {
-        self.program
-            .impls
-            .iter()
-            .filter(|imp| imp.trait_.as_ref().is_some_and(|t| t.name == "From"))
-            .filter_map(|imp| Self::type_head(self.program, &imp.ty))
-            .map(|head| format!("{head}.from"))
-            .collect()
-    }
-
-    /// An unsettled method name reaches every head that implements it.
-    fn targets(&self, key: &str) -> Vec<Name> {
-        let mut targets: Vec<_> = self
-            .bodies
-            .keys()
-            .filter(|name| {
-                if key.starts_with('.') {
-                    name.ends_with(key)
-                } else {
-                    name.as_str() == key
-                }
-            })
-            .cloned()
-            .collect();
-        targets.sort();
-        targets
-    }
-
     /// The witness of the first effect `e` reaches in source order, or `None`
     /// if `e` is pure. Empty for an effect of `e`'s own form; otherwise the
     /// names called through, ending at the impure native or queried relation.
@@ -551,15 +444,13 @@ impl<'p> Purity<'p> {
                 };
                 first.or_else(|| args.iter().find_map(|a| self.effect(a, scope, path)))
             }
-            Expr::Method(recv, m, args, _) => self
-                .effect(recv, scope, path)
-                .or_else(|| self.through(&self.method_key(recv, m, scope), path))
-                .or_else(|| args.iter().find_map(|a| self.effect(a, scope, path))),
-            Expr::Try(inner, _) => self.effect(inner, scope, path).or_else(|| {
-                self.conversions()
-                    .iter()
-                    .find_map(|key| self.through(key, path))
-            }),
+            Expr::Method(..) | Expr::Try(..) => subexprs(e)
+                .into_iter()
+                .find_map(|c| self.effect(c, scope, path))
+                .or_else(|| {
+                    self.method_callee(e)
+                        .and_then(|key| self.through(&key, path))
+                }),
             _ => subexprs(e)
                 .into_iter()
                 .find_map(|c| self.effect(c, scope, path)),
@@ -568,22 +459,16 @@ impl<'p> Purity<'p> {
 
     /// `key` followed by its witness, if `key` is impure.
     fn through(&self, key: &str, path: &[Name]) -> Option<Vec<Name>> {
-        for target in self.targets(key) {
-            if !self.impure.contains_key(&target) || path.contains(&target) {
-                continue;
-            }
-            let mut next_path = path.to_vec();
-            next_path.push(target.clone());
-            if let Some(witness) = self.bodies[&target]
-                .iter()
-                .find_map(|body| self.effect(body.expr, &body.scope, &next_path))
-            {
-                let mut witness = witness;
-                witness.insert(0, key.to_string());
-                return Some(witness);
-            }
+        if !self.impure.contains_key(key) || path.iter().any(|p| p == key) {
+            return None;
         }
-        None
+        let mut next_path = path.to_vec();
+        next_path.push(key.to_string());
+        let mut witness = self.bodies[key]
+            .iter()
+            .find_map(|body| self.effect(body.expr, &body.scope, &next_path))?;
+        witness.insert(0, diagnostic_key(key).into());
+        Some(witness)
     }
 
     /// The effect of naming `x` as a value: a function counts as called, and
@@ -643,28 +528,31 @@ impl<'p> Purity<'p> {
         out
     }
 
+    fn method_callee(&self, e: &Expr) -> Option<Name> {
+        if matches!(e, Expr::Try(..)) {
+            self.bodies
+                .contains_key(TRY_CONVERSIONS)
+                .then(|| TRY_CONVERSIONS.into())
+        } else {
+            calls::method_callee(self.program, e)
+        }
+    }
+
     /// Appends to `out` each callable `e` refers to directly, once.
     fn refs(&self, e: &Expr, scope: &PurityScope, out: &mut Vec<Name>) {
-        let mut push = |key: String| {
-            for target in self.targets(&key) {
-                if !out.contains(&target) {
-                    out.push(target);
-                }
+        let key = match e {
+            Expr::Var(x, _)
+                if !scope.locals.contains(x)
+                    && matches!(self.program.decls.get(x), Some(Decl::Fn(..))) =>
+            {
+                Some(x.clone())
             }
+            _ => self.method_callee(e),
         };
-        match e {
-            Expr::Var(x, _) if !scope.locals.contains(x) => {
-                if matches!(self.program.decls.get(x), Some(Decl::Fn(..))) {
-                    push(x.clone());
-                }
+        if let Some(key) = key {
+            if !out.contains(&key) {
+                out.push(key);
             }
-            Expr::Method(recv, m, _, _) => push(self.method_key(recv, m, scope)),
-            Expr::Try(..) => {
-                for key in self.conversions() {
-                    push(key);
-                }
-            }
-            _ => {}
         }
         for c in subexprs(e) {
             self.refs(c, scope, out);
@@ -681,7 +569,7 @@ impl<'p> Purity<'p> {
     fn check_higher_order(&self, reached: &[Name], span: Span) -> Result<(), RuleError> {
         if let Some(name) = reached.iter().find(|name| self.higher_order(name)) {
             return Err(RuleError::HigherOrder {
-                name: name.clone(),
+                name: diagnostic_key(name).into(),
                 span,
             });
         }
@@ -736,23 +624,17 @@ pub fn check_guards(program: &Program) -> Result<(), RuleError> {
     }
 
     let purity = Purity::new(program);
-    let mut bodies = Vec::new();
+    // The graph already holds function and method scopes. Use only concrete
+    // method keys here, since `.m` repeats the bodies under `Head.m`.
+    let mut bodies: Vec<_> = purity
+        .bodies
+        .iter()
+        .filter(|(key, _)| !key.starts_with('.'))
+        .flat_map(|(_, bs)| bs.iter().map(|b| (b.expr, b.scope.clone())))
+        .collect();
     for decl in program.decls.values() {
-        match decl {
-            Decl::Fn(_, params, _, expr) => {
-                let body = Body::new(expr, params, None, false);
-                bodies.push((body.expr, body.scope));
-            }
-            Decl::Global(_, expr) => {
-                let body = Body::new(expr, &[], None, false);
-                bodies.push((body.expr, body.scope));
-            }
-            _ => {}
-        }
-    }
-    for imp in &program.impls {
-        for method in &imp.methods {
-            let body = Body::new(&method.body, &method.params, Some(&imp.ty), false);
+        if let Decl::Global(_, expr) = decl {
+            let body = Body::new(expr, [], false, false);
             bodies.push((body.expr, body.scope));
         }
     }

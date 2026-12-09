@@ -28,7 +28,7 @@ I prioritized maintainability. For each problem, I chose a representation that m
 
 ## [Ledger](ledger.brg)
 
-**Solution.** I used imperative updates because the input already numbers the accounts. A `for` loop processes transfers in order, and a single `if` guards both array writes. With balances 50 and 20, transferring 30 from account 0 to account 1 leaves 20 and 50. A subsequent request to send 60 from account 1 fails the guard. That branch leaves both balances alone and sets `ref first_rejected` only if it still holds −1.
+**Solution.** I used imperative updates because each transfer depends on the balances left by earlier transfers. The account IDs run from 0 to `n - 1`, so I can use each ID directly as an index into the balance array. A `for` loop processes transfers in order, and a single `if` guards both array writes. With balances 50 and 20, transferring 30 from account 0 to account 1 leaves 20 and 50. A subsequent request to send 60 from account 1 fails the guard. That branch leaves both balances alone and sets `ref first_rejected` only if it still holds −1.
 
 **Alternative.** A functional fold could carry a pair containing the balance list and the first rejection index. A successful transfer would return a list with two entries replaced. A rejection would reuse the list and update only the index if needed.
 

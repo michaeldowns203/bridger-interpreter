@@ -2,7 +2,7 @@
 
 I prioritized maintainability. For each problem, I chose a representation that makes it easy to trace an answer by hand and identify the code I would edit if a rule changed.
 
-## [Prerequisites](prerequisites.brg)
+## [Prerequisites](prereqs.brg)
 
 **Solution.** I used recursion with imperative state to walk the course graph. I use each course’s position in the names array as its ID. The list operation `prior :: requirements[course]` adds one direct prerequisite to that course’s list. For example, `pl` requires `data_structures` both directly and through `algorithms`. In `prerequisite_count`, a `for` loop checks each prerequisite. On the first visit, it marks the course in the shared `seen` array and adds one plus the recursive count to its local `ref total`. Bridger arrays are shared across calls, so the second path sees the mark and contributes zero. Each query starts with a fresh `seen` array.
 

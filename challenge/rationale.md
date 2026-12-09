@@ -4,15 +4,15 @@ I prioritized maintainability. For each problem, I chose a representation that m
 
 ## [Prerequisites](prerequisites.brg)
 
-**Solution.** I used recursion with imperative state to walk the course graph. Each course name gets an array index, and `requirements[course]` holds a list of its direct prerequisites. For example, `pl` requires `data_structures` both directly and through `algorithms`. In `prerequisite_count`, a `for` loop checks each prerequisite. On the first visit, it marks the course in the shared `seen` array and adds one plus the recursive count to its local `ref total`. The second path sees the mark and contributes zero.
+**Solution.** I used recursion with imperative state to walk the course graph. I use each course’s position in the names array as its ID. The list operation `prior :: requirements[course]` adds one direct prerequisite to that course’s list. For example, `pl` requires `data_structures` both directly and through `algorithms`. In `prerequisite_count`, a `for` loop checks each prerequisite. On the first visit, it marks the course in the shared `seen` array and adds one plus the recursive count to its local `ref total`. Bridger arrays are shared across calls, so the second path sees the mark and contributes zero. Each query starts with a fresh `seen` array.
 
-**Alternative.** A relational solution needs two rules. If A directly requires B, then B is a prerequisite of A. If B is a prerequisite of A and B directly requires C, then C is also a prerequisite of A. Bridger deduplicates the resulting pairs, so no visited array is needed.
+**Alternative.** A relational solution needs two rules. If A directly requires B, then B is a prerequisite of A. If B is a prerequisite of A and B directly requires C, then C is also a prerequisite of A. Bridger deduplicates the resulting pairs. Counting the pairs whose first course matches the query then gives the answer.
 
 **Comparison.** I chose the walk because I can follow one query and see exactly where each course is counted. Each new query repeats that work, though. Computing the relation once would be useful if many queries reused the same catalogue.
 
 ## [Simplify](simplify.brg)
 
-**Solution.** I used functional tree processing. The `Expr` algebraic data type represents literals, a variable, addition, and multiplication. `read_expr` consumes the prefix input recursively. The helpers use `match` on the two simplified operands and return an `Expr`. For `(x * 1) + 0`, `multiply_terms` returns `X`, then `add_terms` sees `X + 0` and also returns `X`. A new addition rule belongs in one helper.
+**Solution.** I used functional tree processing. The `Expr` algebraic data type represents literals, a variable, addition, and multiplication. In `read_expr`, I match on `read_int_opt()`: `Some(n)` gives me a literal, and `None` leaves the word for `read_line()`. For an operator, two recursive calls read its left and right subtrees in order. The helpers use `match` on the two simplified operands and return an `Expr`. For `(x * 1) + 0`, `multiply_terms` returns `X`, then `add_terms` sees `X + 0` and also returns `X`. A new addition rule belongs in one helper.
 
 **Alternative.** An imperative solution could read the tokens into an array and scan them backward with a stack. An operand goes on the stack. An operator pops the left and right operands, simplifies them, and pushes the result.
 
@@ -20,7 +20,7 @@ I prioritized maintainability. For each problem, I chose a representation that m
 
 ## [Scheduler](scheduler.brg)
 
-**Solution.** I used imperative simulation. A `while` loop runs one round at a time, and a `for` loop visits job IDs in order. The mutable array `remaining` stores each job’s work. When a job finishes, I set its entry to zero, print its ID, and decrement `ref unfinished`. If jobs 0, 1, and 2 start a round and job 1 finishes, the next scan skips its zero entry and runs 0 then 2. That is exactly the order in which those jobs rejoined the queue.
+**Solution.** I used imperative simulation. A `while` loop runs one round at a time, and a `for` loop visits job IDs in order. The mutable array `remaining` stores each job’s work. If a job needs more than one quantum, I subtract the quantum from its entry and move to the next job. When a job finishes, I set its entry to zero, print its ID, and decrement `ref unfinished`. If jobs 0, 1, and 2 start a round and job 1 finishes, the next scan skips its zero entry and runs 0 then 2. That is exactly the order in which those jobs rejoined the queue.
 
 **Alternative.** A functional solution could pass a list of `(job ID, work left)` pairs to a recursive function. Each call takes the first pair, gives it one turn, and appends an updated pair only if the job survives.
 
@@ -36,7 +36,7 @@ I prioritized maintainability. For each problem, I chose a representation that m
 
 ## [Planner](planner.brg)
 
-**Solution.** Planner shows why I prioritized maintainability in Prerequisites. The recursive walk already has one place where a course contributes to the total, immediately after the visited check. Once I read the credit hours into an array indexed by course ID and passed it to the walk, the only change to the calculation was replacing `1` with `credits[prior]`. If two paths reach `data_structures`, the same visited check that counted it once now counts its four credits once. That let me meet the new requirement with a small edit to the code I already understood.
+**Solution.** Planner shows why I prioritized maintainability in Prerequisites. I reused the recursive function and its imperative state. Each call loops over the course’s prerequisite list and accumulates a local total. All calls for one query share the same Boolean array, so a course contributes only on its first visit. Once I read the credit hours into an array indexed by course ID and passed it to the walk, the only change to the calculation was replacing `1` with `credits[prior]`. If two paths reach `data_structures`, the same visited check that counted it once now counts its four credits once. That let me meet the new requirement with a small edit to the code I already understood.
 
 **Alternative.** A relational solution could derive distinct prerequisite pairs as above. For a query, I could collect the matching course IDs and use a functional `fold` to add their credits.
 

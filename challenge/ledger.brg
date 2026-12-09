@@ -1,0 +1,20 @@
+fn main() {
+    let n = read_int();
+    let balances = array(n, 0);
+    for account in range(0, n) { balances[account] := read_int(); };
+
+    ref first_rejected = -1;
+    for transfer in range(0, read_int()) {
+        let source = read_int();
+        let target = read_int();
+        let amount = read_int();
+        if balances[source] >= amount {
+            balances[source] := balances[source] - amount;
+            balances[target] := balances[target] + amount;
+        } else {
+            if deref first_rejected == -1 { first_rejected := transfer; };
+        };
+    };
+    for balance in to_list(balances) { println(balance); };
+    println(deref first_rejected);
+}

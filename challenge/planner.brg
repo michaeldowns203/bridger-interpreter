@@ -1,0 +1,38 @@
+// Course numbers are the positions of their names in the input.
+fn course_id(names: Array<String>, name: String) -> Int {
+    for i in range(0, len(names)) {
+        if names[i] == name { return i; };
+    };
+    -1
+}
+
+fn prerequisite_credits(course: Int, requirements: Array<[Int]>, seen: Array<Bool>, credits: Array<Int>) -> Int {
+    ref total = 0;
+    for prior in requirements[course] {
+        if not seen[prior] {
+            seen[prior] := true;
+            total := deref total + credits[prior] + prerequisite_credits(prior, requirements, seen, credits);
+        };
+    };
+    deref total
+}
+
+fn main() {
+    let n = read_int();
+    let names = array(n, "");
+    for i in range(0, n) { names[i] := read_line(); };
+
+    let credits = array(n, 0);
+    for i in range(0, n) { credits[i] := read_int(); };
+
+    let requirements: Array<[Int]> = array(n, []);
+    for i in range(0, read_int()) {
+        let course = course_id(names, read_line());
+        let prior = course_id(names, read_line());
+        requirements[course] := prior :: requirements[course];
+    };
+    for i in range(0, read_int()) {
+        let course = course_id(names, read_line());
+        println(prerequisite_credits(course, requirements, array(n, false), credits));
+    };
+}

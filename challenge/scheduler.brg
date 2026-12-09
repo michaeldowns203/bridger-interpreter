@@ -1,0 +1,23 @@
+fn main() {
+    let quantum = read_int();
+    let n = read_int();
+    let remaining = array(n, 0);
+    for job in range(0, n) { remaining[job] := read_int(); };
+
+    // Survivors rejoin in the same relative order, so one scan is one round.
+    ref unfinished = n;
+    while deref unfinished > 0 {
+        for job in range(0, n) {
+            let work = remaining[job];
+            if work > 0 {
+                if work <= quantum {
+                    remaining[job] := 0;
+                    println(job);
+                    unfinished := deref unfinished - 1;
+                } else {
+                    remaining[job] := work - quantum;
+                };
+            };
+        };
+    };
+}

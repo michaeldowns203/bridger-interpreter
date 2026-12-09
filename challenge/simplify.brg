@@ -1,0 +1,32 @@
+type Expr = Lit(Int) | X | Add(Expr, Expr) | Mul(Expr, Expr);
+
+fn add_terms(left: Expr, right: Expr) -> Expr =
+    match (left, right) {
+        (Lit(a), Lit(b)) => Lit(a + b),
+        (Lit(0), e) => e,
+        (e, Lit(0)) => e,
+        _ => Add(left, right),
+    };
+
+fn multiply_terms(left: Expr, right: Expr) -> Expr =
+    match (left, right) {
+        (Lit(a), Lit(b)) => Lit(a * b),
+        (Lit(0), _) => Lit(0),
+        (_, Lit(0)) => Lit(0),
+        (Lit(1), e) => e,
+        (e, Lit(1)) => e,
+        _ => Mul(left, right),
+    };
+
+// Each recursive call consumes one complete subtree and returns its simplified form.
+fn read_expr() -> Expr =
+    match read_int_opt() {
+        Some(n) => Lit(n),
+        None => match read_line() {
+            "add" => add_terms(read_expr(), read_expr()),
+            "mul" => multiply_terms(read_expr(), read_expr()),
+            _ => X,
+        },
+    };
+
+fn main() { println(read_expr()); }
